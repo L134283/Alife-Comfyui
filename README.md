@@ -231,14 +231,14 @@ AI 默认不再写画风/质量类提示词（如 masterpiece、best quality、s
 - `prompt` 会写入提示词输入；其余模板输入按需用 `generateimage` 的 `templateparams` 传（JSON 对象）。
 - 模板通常自带画风/质量前缀，本插件**不会**再叠加全局前缀，避免重复；需要额外前缀时写在画风预设的 `f` 字段。
 - 模板未声明输入（未在 App Builder 中标记）时无法注入，会给出明确报错。
-- AI 可用 `getcomfyuistyle` 查看画风预设与当前模板的输入明细。
+- AI 可用 `getcomfyuitemplate` 查看模板已声明的输入（名称、类型、默认值）与该模板可用的画风，用 `getcomfyuistyle` 查看画风预设列表。
 
 **两种模式的 AI 提示词是严格分家的**（不会互相干扰）：
 
 | | 工作流模式 | APP-MCP 模板模式 |
 |---|---|---|
-| 注入的选择项 | 方向枚举 + 默认方向 + `workflow` 列表 + 图生图 denoise 档位 + 节点控制 | 模板列表 + 默认模板 + **默认模板已声明的输入明细** + 可切换的 ZML 画风组 + `params`/`prompt` 写入位置 |
-| 显式排除 | 声明 `template`/`templateparams` 无效 | 声明 `workflow`/`model`/`steps`/`cfg`/`sampler`/`scheduler`/`batch_size`/`denoise`/`nodeOverrides` 一律无效 |
+| 注入的选择项 | 方向枚举 + 默认方向 + `workflow` 列表 + 图生图 denoise 档位 + 节点控制 | 模板列表 + 默认模板 + **默认模板已声明的输入** + 画风预设 + `templateparams` 用法；其它模板的输入明细由 AI 按需调 `getcomfyuitemplate` |
+| 显式排除 | `template`/`templateparams`/`style` 参数直接隐藏 | `workflow`/`model`/`steps`/`cfg`/`sampler`/`scheduler`/`batch_size`/`denoise`/`nodeOverrides` 参数直接隐藏 |
 | 画风/质量由谁决定 | 插件固定前缀或工作流 | 模板自身 **＋ 插件固定前缀（默认拼接，可关闭）** |
 | 尺寸 | `orientation` 与 `width`/`height` 可用 | 由模板决定；仅当模板声明 `width`/`height` 输入才可覆盖，`orientation` 无效 |
 
@@ -338,7 +338,7 @@ AI 默认不再写画风/质量类提示词（如 masterpiece、best quality、s
 - **workflow 模式**：直接改提交给 ComfyUI 的节点数据，**无需任何额外配置**。
 - **appmcp 模式**：数据取自模板自带的工作流，因此模板需暴露 ZML 加载器的**数据输入**（App Builder 里把 `lora_loader_data` 标记为输入并刷新模板）；否则会给出明确报错。
 - 组名要**完全一致**（含中文）；写错会报错并列出可用组名。
-- 不知道有哪些组？让 AI 调 `getcomfyuistyle`，会列出**当前工作流/模板的 ZML 组名**。
+- 不知道有哪些组？让 AI 调 `getcomfyuitemplate`（模板模式），会列出**该模板的 ZML 组名**与可用画风。
 
 ### 为什么不用 `p` 直接塞整段数据
 
@@ -372,6 +372,13 @@ AI 默认不再写画风/质量类提示词（如 masterpiece、best quality、s
 超时或连接失败时，提示中会提醒：若同机开了语音优先，Comfy 进程可能已被结束，需手动重启 ComfyUI。
 
 ## 版本历史
+
+### v5.1.2（2026-12-04）
+
+- **新增按模板查询输入**：APP-MCP 模板模式下，AI 可用 `getcomfyuitemplate` 按模板名查看该模板已声明的输入（名称、类型、默认值），以及该模板可用的画风；`getcomfyuistyle` 只负责查看画风预设
+- **画风预设按模板分组**：给 AI 的画风清单会标明每个画风属于哪个模板（ZML 组只存在于特定模板），画风挂错模板时报错会直接提示应使用的模板
+- **填错输入会提醒 AI**：`templateparams` 里出现模板没有的输入时，除日志外还会提醒 AI 并列出该模板可填的输入
+- **AI 功能说明精简**：去掉重复与无效的内容，`templateParams` / `nodeOverrides` 的参数说明注明双引号需写成 `&quot;`
 
 ### v5.1.1（2026-11-15）
 

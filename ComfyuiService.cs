@@ -103,6 +103,8 @@ public class ComfyuiService(
     List<AppMcpClient.AppMcpTemplate> _appMcpTemplates = new();
     // 启动时缓存的「默认模板」明细（输入名/类型），让注入说明与 UI 提示精确到该模板
     AppMcpClient.AppMcpTemplate? _appMcpDefaultTemplate;
+    // 各模板的 ZML LoRA 组（启动时读取，最多 9 个模板；只记暴露了 lora_loader_data 输入的模板），用于把画风预设按模板归类
+    readonly Dictionary<string, List<string>> _templateZmlGroups = new(StringComparer.Ordinal);
 
     CharacterPromptIndex? _characterPromptIndex;
     // AnimaDex 在线角色扩充：由本地索引构建的「中文名/别名 → 英文名」「中文作品 → 英文作品」映射（键已小写去标点）
@@ -205,6 +207,7 @@ public class ComfyuiService(
                         apiBase, defaultTemplateName, cfg.ApiToken);
                     if (_appMcpDefaultTemplate != null)
                     {
+                        RememberTemplateZml(_appMcpDefaultTemplate);
                         Log($"APP-MCP 默认模板「{defaultTemplateName}」输入: "
                             + (_appMcpDefaultTemplate.Inputs.Count == 0
                                 ? "(无)"
@@ -216,6 +219,23 @@ public class ComfyuiService(
                 {
                     LogWarn($"APP-MCP 默认模板读取失败（不影响生图）: {ex.Message}");
                 }
+            }
+
+            // 其余模板并行读取 ZML 组：注入说明时才能告诉 AI「哪些画风预设配哪个模板」，
+            // 避免 AI 把 913流 的画风挂到 moss 模板上（会报 ZML 里没有该组）。失败不阻塞。
+            if (_appMcpTemplates.Count > 0)
+            {
+                var otherTemplates = _appMcpTemplates
+                    .Where(t => !t.Name.Equals(defaultTemplateName, StringComparison.Ordinal))
+                    .Take(8)
+                    .ToList();
+                var fetched = await Task.WhenAll(otherTemplates.Select(async t =>
+                {
+                    try { return await AppMcpClient.GetTemplateAsync(apiBase, t.Name, cfg.ApiToken); }
+                    catch { return null; }
+                }));
+                foreach (var tpl in fetched)
+                    if (tpl != null) RememberTemplateZml(tpl);
             }
         }
         else
@@ -311,9 +331,9 @@ public class ComfyuiService(
         var characterLookupAvailable = _characterPromptIndex != null || cfg.EnableAnimadexCharacterSearch;
         var characterLookupNote = characterLookupAvailable
             ? "\n【角色检索】\n"
-              + "- findcharacterprompt 只认 status: matched；ambiguous 返回候选时带作品名重查，禁止直接猜 tag；组合时保持 &amp; 等转义原文。\n"
+              + "- findcharacterprompt 只认 status: matched；返回 ambiguous 时带作品名重查，不要直接猜 tag；返回的 Tag 原样使用（保留 &amp; 等转义）。\n"
               + (cfg.EnableAnimadexCharacterSearch
-                  ? "- 已开在线扩充：本地未收录时该函数会自动联网查在线角色库（默认 DanbooruSearch 镜像，支持中文名；也可配 Danbooru / AnimaDex）；返回 source: mirror/danbooru/animadex，服装段缺失时按请求自写；在线查询失败会自动回到纯本地提示。\n"
+                  ? "- 已开在线扩充：本地未收录时自动联网查询（支持中文名），在线失败自动回退本地。\n"
                   : "")
             : "";
 
@@ -327,12 +347,12 @@ public class ComfyuiService(
             ? $"""
 
             【显存释放】
-            - 空闲自动卸载已开启：距上次生图空闲超过 {cfg.AutoUnloadIdleHours} 小时 {cfg.AutoUnloadIdleMinutes} 分钟会自动卸载模型。用户要求立即腾显存/给其他程序让 GPU/长期不用生图时，仍可调 unloadcomfyuimodels 立即卸载；用 setcomfyuiidleunload 可查看或调整空闲时长。
+            - 空闲自动卸载已开启：生图结束空闲超过 {cfg.AutoUnloadIdleHours} 小时 {cfg.AutoUnloadIdleMinutes} 分钟会自动卸载模型。用户要立即释放显存时调 unloadcomfyuimodels；要调整空闲时长调 setcomfyuiidleunload。
             """
             : """
 
             【显存释放】
-            - 用户要求释放显存/给其他程序腾 GPU/长时间不用生图时，调 unloadcomfyuimodels 立即卸载已加载模型；也可用 setcomfyuiidleunload 开启并设置空闲超时后自动卸载（当前空闲自动卸载为关闭）。
+            - 空闲自动卸载未开启。用户要释放显存时调 unloadcomfyuimodels；想空闲后自动释放时调 setcomfyuiidleunload。
             """;
 
         var danbooruNote = "";
@@ -349,7 +369,7 @@ public class ComfyuiService(
             };
 
             var artistLine = cfg.EnableDanbooruArtistRecommend
-                ? "\n- 仅当用户明确要画风/画师时，可再调用 getdanbooruartists（tags=已确定的英文 tag）；单次生图最多 1 次；未要求不要调用。"
+                ? "\n- 单次生图 getdanbooruartists 最多 1 次。"
                 : "";
 
             danbooruNote = $"""
@@ -372,14 +392,13 @@ public class ComfyuiService(
             var defaultTemplate = string.IsNullOrWhiteSpace(cfg.AppMcpTemplate)
                 ? "未设置（必须由 AI 指定 template）"
                 : cfg.AppMcpTemplate;
-            var promptParam = string.IsNullOrWhiteSpace(cfg.AppMcpPromptParam) ? "positive" : cfg.AppMcpPromptParam.Trim();
             var defaultParams = string.IsNullOrWhiteSpace(cfg.AppMcpDefaultParams) ? "{}" : cfg.AppMcpDefaultParams.Trim();
 
             // 按「默认模板」的实际声明给出精确说明（读不到时退化为通用说明）
             var templateDetail = "";
-            var imageLine = "- 图生图：仅当模板声明了图片输入时才支持 imagepath，未声明会被忽略（插件会记日志）。";
+            var imageLine = "- 图生图：模板声明了图片输入才支持 imagepath。";
             var prefixLine = cfg.AppMcpUseGlobalPrefix
-                ? "- 画风/质量：插件固定前缀会拼在 prompt 最前；若模板内部已带同类前缀可能重复，可在插件配置里关闭。"
+                ? "- 插件固定前缀会自动拼在 prompt 最前，prompt 里不要重复写。"
                 : "";
             if (_appMcpDefaultTemplate != null)
             {
@@ -387,7 +406,7 @@ public class ComfyuiService(
                     ? "(无输入)"
                     : string.Join("、", _appMcpDefaultTemplate.Inputs.Select(
                         kv => $"{kv.Key}({kv.Value.Type.ToLowerInvariant()})"));
-                templateDetail = $"\n- 默认模板已声明输入：{declaredInputs}。";
+                templateDetail = $"\n- 默认模板的输入：{declaredInputs}。";
 
                 imageLine = FindTemplateImageParam(_appMcpDefaultTemplate) != null
                     ? "- 图生图：默认模板已声明图片输入，可用 imagepath。"
@@ -397,33 +416,37 @@ public class ComfyuiService(
 
             var defaultParamsLine = defaultParams == "{}"
                 ? ""
-                : $"- 模板默认参数已由插件配置：{defaultParams}（AI 可用 params 覆盖其中已声明的输入）。";
+                : $"- 模板默认参数已由插件配置：{defaultParams}（AI 可用 templateparams 覆盖其中已声明的输入）。";
 
             // 用户在 UI 填写的「模板自定义说明」：原样注入，供 AI 理解模板各开关/参数的用法
             var templateNotesLine = string.IsNullOrWhiteSpace(cfg.AppMcpTemplateNotes)
                 ? ""
-                : "- 模板自定义说明（作者填写，调用模板 / 传 params 时参考）：\n"
+                : "- 模板自定义说明（作者填写，传 templateparams 时参考）：\n"
                   + cfg.AppMcpTemplateNotes.Trim();
 
-            appMcpNote = $$"""
-
-            【当前后端：APP-MCP 模板模式】
-            - 调用方式：prompt 写画面（插件会自动写入模板输入「{{promptParam}}」）；用 template 选模板（不传则用默认模板）；用 params 传其它模板输入（JSON 对象，如 {"参数名": 值}）。
-            - 可用模板：{{templateList}}；默认模板：{{defaultTemplate}}。{{templateDetail}}
-            {{templateNotesLine}}
-            {{defaultParamsLine}}
-            - params 中只有模板已声明的输入才生效（未声明的会被忽略）；需要输入明细时调用 getcomfyuistyle。
-            {{imageLine}}
-            {{prefixLine}}
-            """;
+            // 按行拼接：可选行为空时直接不输出，避免模板字符串留下空白行白占 token
+            var appMcpLines = new List<string>
+            {
+                "【当前后端：APP-MCP 模板模式】",
+                "- generateimage：prompt 写画面，由插件自动写入模板的提示词输入；template 选模板（不传用默认模板）；其它模板输入用 templateparams 传（JSON 对象，属性值里的双引号写成 &quot;)。",
+                $"- 可用模板：{templateList}；默认模板：{defaultTemplate}。{templateDetail}",
+            };
+            if (templateNotesLine.Length > 0)
+                appMcpLines.Add(templateNotesLine);
+            if (defaultParamsLine.Length > 0)
+                appMcpLines.Add(defaultParamsLine);
+            appMcpLines.Add("- templateparams 只填模板已声明的输入，名称须与输入名完全一致，未声明的会被忽略；使用其它模板或需要输入的类型/默认值时，先调 getcomfyuitemplate（template=模板名）。");
+            if (imageLine.Length > 0)
+                appMcpLines.Add(imageLine);
+            if (prefixLine.Length > 0)
+                appMcpLines.Add(prefixLine);
+            appMcpNote = "\n" + string.Join("\n", appMcpLines);
         }
 
-        // 画风预设：一个工作流/模板切换多种画风
-        var stylePresetList = ParseStylePresets(cfg.StylePresets);
-        var styleNames = stylePresetList.Select(s => s.Name)
-            .Where(n => !string.IsNullOrWhiteSpace(n)).ToList();
-        var styleNote = appMcpMode && styleNames.Count > 0
-            ? $"\n- 画风预设（generateimage 传 style=名称 可一键切换画风）：{string.Join("、", styleNames)}。用户指定某种画风/风格时优先使用对应预设；未命中再自写。"
+        // 画风预设：按「哪个模板能用」归类（读不到模板信息时退化为平铺列表）
+        var styleDescription = DescribeStylePresets(cfg);
+        var styleNote = appMcpMode && styleDescription.Length > 0
+            ? "\n" + styleDescription
             : "";
 
         // ===================== 系统提示词：严格按后端模式分流，禁止串味 =====================
@@ -448,16 +471,10 @@ public class ComfyuiService(
         """;
 
         // 后端专属规则：按模式二选一，两边互不掺入
-        // —— 工作流模式：显式声明模板参数无效，避免 AI 误传 template/templateparams
-        var workflowModeNote = """
-
-        【当前后端：工作流模式】
-        - 只走工作流：不要传 template / templateparams（那是 APP-MCP 模板模式的参数，本模式无效）。
-        """;
-
+        // —— 工作流模式：template/templateparams/style 已从函数参数中隐藏，无需再向 AI 声明「无效」
         var backendRules = appMcpMode
             ? appMcpNote
-            : $"{workflowModeNote}{workflowListDesc}{imageInputNote}{nodeControlDesc}";
+            : $"{workflowListDesc}{imageInputNote}{nodeControlDesc}";
 
         // 详细规则：与各函数的使用时机/约束相关。显式模式直接注入；
         // 隐式模式放进 handler.Explanation，AI 调用 <comfyuiimagegeneration/> 后随文档一并加载，
@@ -539,6 +556,10 @@ public class ComfyuiService(
                 })
                     hiddenParameters.Add(name);
 
+                // 未配置画风预设时 style 无意义
+                if (!ParseStylePresets(cfg.StylePresets).Any(s => !string.IsNullOrWhiteSpace(s.Name)))
+                    hiddenParameters.Add("style");
+
                 // 按默认模板实际能力隐藏无效参数，避免 AI 看到并误传
                 if (_appMcpDefaultTemplate != null)
                 {
@@ -576,7 +597,7 @@ public class ComfyuiService(
             }
 
             var description = appMcpMode
-                ? "使用 ComfyUI-APP-MCP 模板生成图片：template 选模板（默认用配置模板），prompt 写画面，params 传模板输入（可选，含画风/LoRA 组切换参数）。"
+                ? "生成图片：prompt 写画面；template 选模板（不传用默认模板）；其它模板输入用 templateparams 传。"
                 : supportsImageInput
                     ? "使用 ComfyUI 生成图片；传 imagepath 时执行图生图。"
                     : "使用 ComfyUI 生成图片。";
@@ -627,7 +648,7 @@ public class ComfyuiService(
             {
                 exposed.Add(CloneFunctionDocument(
                     searchFn,
-                    "有画面细节时调用以提升质量：自然语言→标准 Danbooru 英文 tag。三种提示词模式均适用；结果按当前模式组织进 prompt，勿把中文原句当 prompt。"));
+                    "有画面细节时调用以提升出图质量：把中文或英文的画面描述转成标准 Danbooru 英文 tag。"));
             }
             if (functions.TryGetValue("getrelateddanboorutags", out var relatedFn))
             {
@@ -658,12 +679,18 @@ public class ComfyuiService(
                 "查看或设置 ComfyUI 空闲自动卸载：距最近一次生图结束空闲超过设定时长后自动卸载模型释放显存。用户想自动释放显存时调用；不传参可查看当前设置。"));
         }
 
-        // 画风预设 / 模板输入明细：始终暴露，AI 按需查看
+        // 模板输入明细 / 画风预设：模板模式按需查看
+        if (appMcpMode && functions.TryGetValue("getcomfyuitemplate", out var templateFunction))
+        {
+            exposed.Add(CloneFunctionDocument(
+                templateFunction,
+                "查看模板已声明的输入（名称、类型、默认值）与该模板可用的画风；填写 generateimage 的 templateparams 前调用。"));
+        }
         if (appMcpMode && functions.TryGetValue("getcomfyuistyle", out var styleFunction))
         {
             exposed.Add(CloneFunctionDocument(
                 styleFunction,
-                "查看画风预设列表（可用 generateimage 的 style 参数一键切换画风）；附带当前模板的输入明细。"));
+                "查看画风预设列表，用 generateimage 的 style 参数按名称套用。"));
         }
 
         var handlerDesc = appMcpMode ? "ComfyUI 生图（APP-MCP 模板模式）" : "ComfyUI 生图（工作流模式）";
@@ -728,10 +755,10 @@ public class ComfyuiService(
         [Description("【高级】大模型文件名（如 meinamix_v11.safetensors），覆盖 CheckpointLoader 中的 ckpt_name")] string? model = null,
         [Description("降噪强度 0.0~1.0，仅图生图有效。控制原图保留程度，文生图请勿传入")] double? denoise = null,
         [Description("【高级】批次大小，覆盖 EmptyLatentImage 中的 batch_size")] int? batch_size = null,
-        [Description("【高级】安全节点覆盖，格式 {\"节点ID\":{\"参数名\":标量值}}")] string? nodeOverrides = null,
-        [Description("画风预设名（配置里预设的「画风」/「风格」）。一个工作流或模板即可切换多种画风；不传则用默认画风")] string? style = null,
-        [Description("【APP-MCP 模板模式】指定模板名（不传则用配置里的默认模板）")] string? template = null,
-        [Description("【APP-MCP 模板模式】模板输入参数（JSON 对象），如 {\"参数名\": 值}；只有模板已声明的输入才会生效")] string? templateParams = null)
+        [Description("【高级】安全节点覆盖，格式 {&quot;节点ID&quot;:{&quot;参数名&quot;:标量值}}（属性值里的双引号需 XML 转义为 &quot;）")] string? nodeOverrides = null,
+        [Description("画风预设名（见说明中的画风预设列表）；不传则用模板默认画风")] string? style = null,
+        [Description("模板名；不传则用默认模板")] string? template = null,
+        [Description("模板的其它输入（JSON 对象），如 {&quot;输入名&quot;: true}（属性值里的双引号需 XML 转义为 &quot;）；只填 getcomfyuitemplate 列出的输入名，未声明的会被忽略")] string? templateParams = null)
     {
         var cfgConfig = Configuration ?? new ComfyuiConfig();
         if (!cfgConfig.PriorityImageGen)
@@ -2476,6 +2503,103 @@ public class ComfyuiService(
         }
     }
 
+    /// <summary>记住模板的 ZML 组（启动时调用），供画风预设按模板归类。未暴露 lora_loader_data 输入的模板不记。</summary>
+    void RememberTemplateZml(AppMcpClient.AppMcpTemplate tpl)
+    {
+        if (FindTemplateZmlDataInput(tpl) == null)
+            return;
+        _templateZmlGroups[tpl.Name] = ComfyuiWorkflowConverter.ListZmlLoraGroups(TryReadTemplateZmlData(tpl));
+    }
+
+    /// <summary>包含某个 ZML 组（画风）的模板名。</summary>
+    List<string> FindTemplatesForStyle(ComfyuiConfig cfg, string group)
+        => _templateZmlGroups
+            .Where(kv => kv.Value.Contains(group.Trim(), StringComparer.OrdinalIgnoreCase))
+            .Select(kv => kv.Key)
+            .ToList();
+
+    /// <summary>某个模板可用的画风预设名；未按 ZML 组切换的预设不限模板。</summary>
+    static List<string> ListUsableStyles(IEnumerable<StyleEntry> styles, string? zmlInput, List<string> groups)
+        => styles
+            .Where(s => string.IsNullOrWhiteSpace(s.Group)
+                        || (zmlInput != null && groups.Contains(s.Group.Trim(), StringComparer.OrdinalIgnoreCase)))
+            .Select(s => s.Name)
+            .ToList();
+
+    /// <summary>
+    /// 给 AI 的画风预设说明（一行，以「- 」开头；无预设时返回空串）。
+    /// ZML 组只存在于特定模板，画风挂错模板会报错，所以按「哪个模板可用」分组；读不到模板信息时退化为平铺列表。
+    /// </summary>
+    string DescribeStylePresets(ComfyuiConfig cfg)
+    {
+        var styles = ParseStylePresets(cfg.StylePresets)
+            .Where(s => !string.IsNullOrWhiteSpace(s.Name))
+            .ToList();
+        if (styles.Count == 0)
+            return "";
+
+        var head = "- 画风预设（generateimage 传 style=名称）";
+        if (_templateZmlGroups.Count == 0)
+            return $"{head}：{string.Join("、", styles.Select(s => s.Name))}。";
+
+        // 默认模板排最前，其后按模板列表顺序
+        var order = new List<string>();
+        var defaultName = (cfg.AppMcpTemplate ?? "").Trim();
+        if (_templateZmlGroups.ContainsKey(defaultName))
+            order.Add(defaultName);
+        foreach (var n in _appMcpTemplates.Select(t => t.Name).Concat(_templateZmlGroups.Keys))
+            if (_templateZmlGroups.ContainsKey(n) && !order.Contains(n, StringComparer.Ordinal))
+                order.Add(n);
+
+        var assigned = new HashSet<string>(StringComparer.Ordinal);
+        var parts = new List<string>();
+        foreach (var tplName in order)
+        {
+            var names = styles
+                .Where(s => !string.IsNullOrWhiteSpace(s.Group)
+                            && _templateZmlGroups[tplName].Contains(s.Group.Trim(), StringComparer.OrdinalIgnoreCase))
+                .Select(s => s.Name)
+                .ToList();
+            if (names.Count == 0)
+                continue;
+            names.ForEach(n => assigned.Add(n));
+            parts.Add($"template「{tplName}」可用: {string.Join("、", names)}");
+        }
+
+        var generic = styles.Where(s => string.IsNullOrWhiteSpace(s.Group)).Select(s => s.Name).ToList();
+        if (generic.Count > 0)
+            parts.Add($"任意模板可用: {string.Join("、", generic)}");
+        var unmatched = styles.Where(s => !assigned.Contains(s.Name) && !generic.Contains(s.Name))
+            .Select(s => s.Name).ToList();
+        if (unmatched.Count > 0)
+            parts.Add($"未匹配到任何模板的 ZML 组（暂不可用）: {string.Join("、", unmatched)}");
+
+        return $"{head}；按 ZML 组切换的画风须搭配对应 template：" + string.Join("；", parts) + "。";
+    }
+
+    /// <summary>AI 通过 templateparams 传入、但模板未声明的输入名（用于提醒 AI）。</summary>
+    static List<string> FindUndeclaredInputs(AppMcpClient.AppMcpTemplate tpl, string? templateParams)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(templateParams))
+            return result;
+        try
+        {
+            if (JsonNode.Parse(templateParams) is not JsonObject obj)
+                return result;
+            foreach (var kv in obj)
+            {
+                if (!tpl.HasInput(kv.Key))
+                    result.Add(kv.Key);
+            }
+        }
+        catch
+        {
+            // JSON 非法时由 BuildTemplateParams 统一报错
+        }
+        return result;
+    }
+
     /// <summary>组装模板输入：配置默认 → 画风预设 → AI 显式 → 提示词。只保留模板已声明的输入。</summary>
     JsonObject BuildTemplateParams(
         ComfyuiConfig cfg, AppMcpClient.AppMcpTemplate tpl,
@@ -2499,7 +2623,18 @@ public class ComfyuiService(
                 ?? throw new Exception(
                     $"画风预设「{style.Name}」用 ZML 组切换，但读不到模板工作流里的 lora_loader_data，无法改组开关。");
 
-            raw[dataInput] = ComfyuiWorkflowConverter.EnableZmlLoraGroup(baseData, style.Group);
+            try
+            {
+                raw[dataInput] = ComfyuiWorkflowConverter.EnableZmlLoraGroup(baseData, style.Group);
+            }
+            catch (ArgumentException ex)
+            {
+                // 组不在当前模板里：直接告诉 AI 该配哪个模板，省得它反复试错
+                var owners = FindTemplatesForStyle(cfg, style.Group);
+                throw new Exception(ex.Message + (owners.Count > 0
+                    ? $"。画风「{style.Name}」只适用于模板: {string.Join("、", owners)}（generateimage 需同时传 template）"
+                    : $"。画风「{style.Name}」的 ZML 组不在任何已读取的模板里"), ex);
+            }
             Log($"APP-MCP 画风预设: {style.Name} → ZML 组「{style.Group}」（写入模板输入 {dataInput}）");
         }
 
@@ -2517,7 +2652,7 @@ public class ComfyuiService(
         if (dropped.Count > 0)
         {
             LogWarn($"模板未声明这些输入，已忽略: {string.Join("、", dropped)}（如需生效，"
-                    + "请在 APP-MCP App Builder 中把对应控件标记为输入，或改用 getcomfyuistyle 查看可填字段）");
+                    + "请在 APP-MCP App Builder 中把对应控件标记为输入；模板的可填输入可用 getcomfyuitemplate 查看）");
         }
 
         var promptParam = ResolveTemplatePromptParam(cfg, tpl);
@@ -2737,6 +2872,16 @@ public class ComfyuiService(
             var parameters = BuildTemplateParams(cfg, tpl, prompt, style, templateParams);
             ApplyTemplateResolution(parameters, tpl, orientation, width, height, cfg);
 
+            // AI 传了模板没有的输入：除了日志，也直接提醒 AI，避免「设了却没生效」
+            var undeclared = FindUndeclaredInputs(tpl, templateParams);
+            if (undeclared.Count > 0)
+            {
+                var fillable = string.Join("、", tpl.Inputs.Keys
+                    .Where(k => !k.Equals(ResolveTemplatePromptParam(cfg, tpl), StringComparison.Ordinal)));
+                interactor.Poke($"注意：模板「{tpl.Name}」没有这些输入，已忽略: {string.Join("、", undeclared)}。"
+                    + $"该模板可填的输入: {(fillable.Length > 0 ? fillable : "(无)")}；画风请用 style 切换。");
+            }
+
             // 图生图：模板声明了图片输入才上传
             if (!string.IsNullOrWhiteSpace(imagePath))
             {
@@ -2834,10 +2979,122 @@ public class ComfyuiService(
         }
     }
 
+    /// <summary>
+    /// 查看模板已声明的输入。与 <see cref="GetComfyuiStyle"/>（画风预设）分开：
+    /// 这里按 template 查指定模板（不传 = 默认模板），逐项标出提示词/图片/LoRA 输入与默认值。
+    /// </summary>
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("查看可用的画风预设，以及 APP-MCP 模板模式下的模板输入明细；用于切换画风或填写模板参数")]
-    public async Task GetComfyuiStyle(
-        [Description("可选：画风预设名；传则返回该预设的完整参数，不传则列出所有画风预设")] string? name = null)
+    [Description("查看模板已声明的输入（名称、类型、默认值）与该模板可用的画风；填写 generateimage 的 templateparams 前调用")]
+    public async Task GetComfyuiTemplate(
+        [Description("模板名；不传则查看默认模板")] string? template = null)
+    {
+        var cfg = Configuration ?? new ComfyuiConfig();
+        if (!IsAppMcpMode(cfg))
+        {
+            interactor.Poke("status: unavailable\nreason: 当前不是 APP-MCP 模板模式");
+            return;
+        }
+
+        var name = (template ?? "").Trim();
+        if (name.Length == 0)
+            name = (cfg.AppMcpTemplate ?? "").Trim();
+
+        var knownTemplates = string.Join("、", _appMcpTemplates.Select(t => t.Name));
+        if (name.Length == 0)
+        {
+            interactor.Poke("status: not_found\nreason: 未传 template，且插件未配置默认模板"
+                + (knownTemplates.Length > 0 ? $"\naction: 请传 template=模板名；可用: {knownTemplates}" : ""));
+            return;
+        }
+
+        AppMcpClient.AppMcpTemplate? tpl;
+        try
+        {
+            tpl = await AppMcpClient.GetTemplateAsync(ResolveAppMcpApiBase(cfg), name, cfg.ApiToken);
+        }
+        catch (Exception ex)
+        {
+            interactor.Poke($"status: error\ntemplate: {name}\nreason: {ex.Message}");
+            return;
+        }
+        if (tpl == null)
+        {
+            interactor.Poke($"status: not_found\ntemplate: {name}\naction: 模板不存在或已禁用"
+                + (knownTemplates.Length > 0 ? $"；可用: {knownTemplates}" : ""));
+            return;
+        }
+
+        var promptInput = ResolveTemplatePromptParam(cfg, tpl);
+        var imageInput = FindTemplateImageParam(tpl);
+        var zmlInput = FindTemplateZmlDataInput(tpl);
+        var groups = ComfyuiWorkflowConverter.ListZmlLoraGroups(TryReadTemplateZmlData(tpl));
+
+        var sb = new StringBuilder()
+            .AppendLine("status: found")
+            .Append("template: ").AppendLine(tpl.Name)
+            .AppendLine("inputs:");
+        var fillable = 0;
+        foreach (var input in tpl.Inputs.Values)
+        {
+            var type = input.Type.ToLowerInvariant();
+            sb.Append("- ").Append(input.Name).Append(" (").Append(type).Append(')');
+            if (input.Name.Equals(promptInput, StringComparison.Ordinal))
+            {
+                sb.Append("：提示词输入，由 prompt 自动写入，无需在 templateparams 里传");
+            }
+            else if (imageInput != null && input.Name.Equals(imageInput, StringComparison.Ordinal))
+            {
+                sb.Append("：图生图输入，用 imagepath 传");
+            }
+            else if (zmlInput != null && input.Name.Equals(zmlInput, StringComparison.Ordinal))
+            {
+                sb.Append("：LoRA 组数据，用 style 切换画风，无需直接传");
+            }
+            else
+            {
+                fillable++;
+                if (input.Name.Equals("seed", StringComparison.OrdinalIgnoreCase))
+                    sb.Append("：不传则自动随机");
+                else if (input.DefaultJson.Length > 0 && input.DefaultJson.Length <= 60)
+                    sb.Append("：默认 ").Append(input.DefaultJson);
+            }
+            sb.AppendLine();
+        }
+
+        if (fillable > 0)
+        {
+            sb.Append("usage: generateimage template=\"").Append(tpl.Name)
+                .AppendLine("\"，在 templateparams 里填上述输入，如 {\"输入名\": true}");
+        }
+        else
+        {
+            sb.Append("usage: generateimage template=\"").Append(tpl.Name)
+                .AppendLine("\"，只需写 prompt");
+        }
+
+        // 画风预设按 ZML 组切换：只列出该模板里确实存在的组，避免 AI 选到会报错的画风
+        var usableStyles = ListUsableStyles(ParseStylePresets(cfg.StylePresets), zmlInput, groups);
+        if (zmlInput != null)
+        {
+            sb.Append("可用画风(style): ").AppendLine(usableStyles.Count > 0
+                ? string.Join("、", usableStyles)
+                : "(该模板没有可用的画风预设)");
+        }
+        if (groups.Count > 0)
+            sb.Append("ZML LoRA 组: ").AppendLine(string.Join("、", groups));
+
+        var others = _appMcpTemplates.Select(t => t.Name)
+            .Where(n => !n.Equals(tpl.Name, StringComparison.Ordinal)).ToList();
+        if (others.Count > 0)
+            sb.Append("其它模板: ").AppendLine(string.Join("、", others));
+
+        interactor.Poke(sb.ToString());
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("查看画风预设列表，用 generateimage 的 style 参数按名称套用")]
+    public void GetComfyuiStyle(
+        [Description("可选：画风预设名；传则返回该预设详情，不传则列出所有画风预设")] string? name = null)
     {
         var cfg = Configuration ?? new ComfyuiConfig();
         var styles = ParseStylePresets(cfg.StylePresets);
@@ -2857,78 +3114,22 @@ public class ComfyuiService(
                 .AppendLine("status: found")
                 .Append("style: ").AppendLine(style.Name);
             if (!string.IsNullOrWhiteSpace(style.Template))
-                sb.Append("template: ").AppendLine(style.Template);
-            if (!string.IsNullOrWhiteSpace(style.Prefix))
-                sb.Append("prefix: ").AppendLine(style.Prefix);
-            sb.Append("params: ").AppendLine(string.IsNullOrWhiteSpace(style.Params) ? "(空)" : style.Params);
+                sb.Append("template: ").Append(style.Template).AppendLine("（套用时自动切换到该模板）");
+            else if (!string.IsNullOrWhiteSpace(style.Group))
+            {
+                var owners = FindTemplatesForStyle(cfg, style.Group);
+                if (owners.Count > 0)
+                    sb.Append("template: ").AppendLine(string.Join("、", owners) + "（该画风只在这些模板里可用）");
+            }
             sb.Append("usage: generateimage 传 style=\"").Append(style.Name).AppendLine("\" 即可套用");
             interactor.Poke(sb.ToString());
             return;
         }
 
-        var output = new StringBuilder();
-        output.AppendLine("status: list");
-        output.Append("画风预设: ").AppendLine(styles.Count > 0
-            ? string.Join("、", styles.Select(s => s.Name))
-            : "(未配置)");
-
-        if (IsAppMcpMode(cfg))
-        {
-            var apiBase = ResolveAppMcpApiBase(cfg);
-            var templateName = (cfg.AppMcpTemplate ?? "").Trim();
-            output.Append("默认模板: ").AppendLine(templateName.Length > 0 ? templateName : "(未设置)");
-            if (templateName.Length > 0)
-            {
-                try
-                {
-                    var tpl = await AppMcpClient.GetTemplateAsync(apiBase, templateName, cfg.ApiToken);
-                    if (tpl != null)
-                    {
-                        output.Append("模板输入: ").AppendLine(tpl.Inputs.Count == 0
-                            ? "(无)"
-                            : string.Join("、", tpl.Inputs.Select(kv =>
-                                $"{kv.Key}({kv.Value.Type.ToLowerInvariant()}" +
-                                (string.IsNullOrWhiteSpace(kv.Value.DefaultJson)
-                                    ? ")" : $"，默认 {Truncate(kv.Value.DefaultJson, 60)})"))));
-
-                        var groups = ComfyuiWorkflowConverter.ListZmlLoraGroups(
-                            TryReadTemplateZmlData(tpl));
-                        if (groups.Count > 0)
-                            output.Append("ZML LoRA 组（可用画风）: ").AppendLine(string.Join("、", groups));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    output.Append("模板输入读取失败: ").AppendLine(ex.Message);
-                }
-            }
-        }
-        else
-        {
-            // 工作流模式：顺便列出当前工作流的 ZML LoRA 组，方便配置画风预设
-            try
-            {
-                var path = ResolveWorkflowPath(cfg);
-                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
-                {
-                    var raw = await File.ReadAllTextAsync(path);
-                    var root = JsonNode.Parse(raw);
-                    if (root != null)
-                    {
-                        var groups = ComfyuiWorkflowConverter.ListZmlLoraGroups(
-                            ComfyuiWorkflowConverter.ToApiPrompt(root));
-                        output.Append("当前工作流 ZML LoRA 组（可用画风）: ").AppendLine(
-                            groups.Count > 0 ? string.Join("、", groups) : "(无)");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                output.Append("ZML LoRA 组读取失败: ").AppendLine(ex.Message);
-            }
-        }
-
-        interactor.Poke(output.ToString());
+        var description = DescribeStylePresets(cfg);
+        interactor.Poke(styles.Count == 0
+            ? "status: empty\naction: 未配置画风预设，按用户要求在 prompt 中自写画风"
+            : "status: list\n" + description);
     }
 
     // ===================== 图片下载 & 上传 =====================

@@ -894,7 +894,7 @@ public partial class ComfyuiServiceUI : ModuleUIBase<ComfyuiService, ComfyuiConf
         b.CloseElement();
 
         AddHelp(b, ref i, "画风预设怎么用？",
-            "AI 在 generateimage 里传 style=\"画风名\" 即可切换；也能用 getcomfyuistyle 查看已配画风与模板可用的 ZML 组名。\n"
+            "AI 在 generateimage 里传 style=\"画风名\" 即可切换；AI 可用 getcomfyuistyle 查看已配画风，用 getcomfyuitemplate 查看模板的输入与可用的 ZML 组名。\n"
             + (appMcp
                 ? "最简用法：只填「ZML LoRA 组名」——插件会从当前模板读出该组并只开它。\n"
                   + "精细用法：再填模板名、附加前缀与模板输入 JSON（如 {\"lora_loader_data\":\"……\"}）。"
