@@ -11,6 +11,7 @@ using System.Security;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Alife.Framework;
@@ -123,6 +124,8 @@ public class ComfyuiService(
     readonly object _pendingGenLock = new();
     readonly List<PendingGeneration> _pendingGenerations = new();
     bool _runningPendingGenerations;
+    // 「优先生图未生效」告警每个模块实例只打一次，避免每次生图都刷屏
+    bool _priorityOffWarned;
 
     /// <summary>一次被推迟到本轮结束的生图请求（字段与 GenerateImage 参数一一对应）。</summary>
     record PendingGeneration(
@@ -428,7 +431,7 @@ public class ComfyuiService(
             var appMcpLines = new List<string>
             {
                 "【当前后端：APP-MCP 模板模式】",
-                "- generateimage：prompt 写画面，由插件自动写入模板的提示词输入；template 选模板（不传用默认模板）；其它模板输入用 templateparams 传（JSON 对象，属性值里的双引号写成 &quot;)。",
+                "- generateimage：prompt 写画面，由插件自动写入模板的提示词输入；template 选模板（不传用默认模板）；其它模板输入用 templateparams 传（JSON 对象）。属性值两侧只能用英文直引号（\" 或 '），禁止中文弯引号 “”；JSON 内容可用单引号包裹属性（如 prompt='{\"summary\":...}'），或把 JSON 内双引号写成 &quot;。",
                 $"- 可用模板：{templateList}；默认模板：{defaultTemplate}。{templateDetail}",
             };
             if (templateNotesLine.Length > 0)
@@ -463,6 +466,7 @@ public class ComfyuiService(
 
         var hardRules = $$"""
         【ComfyUI 生图】
+        - 调用标签时属性值必须用英文直引号包裹（"..." 或 '...'），禁止中文弯引号 “”；含 JSON 的属性建议用单引号包裹。
         - 所有 prompt 使用英文，直接描述目标画面，不要把用户的中文命令原句塞进 prompt。
         - 不要写画风/质量类提示词（如 masterpiece、best quality、score、style、画师名等）：画风与质量{{flavorOwner}}，AI 只写主体、动作、服装、构图、场景与氛围；用户明确指定画风/画师时例外。
         {{sizeRule}}
@@ -742,7 +746,7 @@ public class ComfyuiService(
     [XmlFunction(FunctionMode.OneShot)]
     [Description("使用 ComfyUI 工作流生成图片（生图主入口）。正向提示词必填；其余方向/尺寸/图生图/切换工作流/采样参数等均为可选，见各参数说明。")]
     public async Task GenerateImage(
-        [Description("正向提示词，描述画面内容（主体、动作、服装、构图、场景与氛围；画风/质量无需写）")] string prompt,
+        [Description("正向提示词，描述画面内容（主体、动作、服装、构图、场景与氛围；画风/质量无需写）。若为 JSON（如布局提示词），可直接用单引号包裹属性（JSON 内双引号不用转义），或把双引号写成 &quot;")] string prompt,
         [Description("图片方向：portrait=竖版、landscape=横版、square=正方形；实际尺寸取当前配置")] string? orientation = null,
         [Description("输入图片路径或 URL（本地路径、QQ 图片链接等）。传了则图生图，不传则为文生图")] string? imagePath = null,
         [Description("图片宽度，显式指定则覆盖 orientation")] int? width = null,
@@ -758,11 +762,30 @@ public class ComfyuiService(
         [Description("【高级】安全节点覆盖，格式 {&quot;节点ID&quot;:{&quot;参数名&quot;:标量值}}（属性值里的双引号需 XML 转义为 &quot;）")] string? nodeOverrides = null,
         [Description("画风预设名（见说明中的画风预设列表）；不传则用模板默认画风")] string? style = null,
         [Description("模板名；不传则用默认模板")] string? template = null,
-        [Description("模板的其它输入（JSON 对象），如 {&quot;输入名&quot;: true}（属性值里的双引号需 XML 转义为 &quot;）；只填 getcomfyuitemplate 列出的输入名，未声明的会被忽略")] string? templateParams = null)
+        [Description("模板的其它输入（JSON 对象），如 {&quot;输入名&quot;: true}（属性值两侧只能用英文直引号；JSON 内双引号写成 &quot; 或用单引号包裹整个属性）；只填 getcomfyuitemplate 列出的输入名，未声明的会被忽略")] string? templateParams = null)
     {
         var cfgConfig = Configuration ?? new ComfyuiConfig();
+
+        // 容错：AI 偶尔用中文弯引号包裹属性值，框架 XML 解析器会把后续属性吞进上一个属性值
+        // （如 template=“moss工作流”style“moss4插画”templateParams{...}）。
+        // 这里统一清理引号并拆回 template/style/templateParams，同时修正 JSON 参数与 JSON 提示词。
+        NormalizeGenerateArguments(
+            ref prompt, ref orientation, ref imagePath, ref workflow,
+            ref sampler, ref scheduler, ref model, ref nodeOverrides,
+            ref style, ref template, ref templateParams);
+
         if (!cfgConfig.PriorityImageGen)
-            LogWarn($"优先生图未生效：运行时 PriorityImageGen=false（Configuration={(Configuration is null ? "null" : "已注入")}）。请确认 UI 已开启并保存（注意区分「应用到角色/应用到全局」，角色级旧配置会覆盖全局新值），必要时重启活动。");
+        {
+            if (!_priorityOffWarned)
+            {
+                _priorityOffWarned = true;
+                LogWarn($"优先生图未生效：运行时 PriorityImageGen=false（Configuration={(Configuration is null ? "null" : "已注入")}）。请确认 UI 已开启并保存（注意区分「应用到角色/应用到全局」，角色级旧配置会覆盖全局新值），必要时重启活动。");
+            }
+        }
+        else
+        {
+            _priorityOffWarned = false;
+        }
         if (cfgConfig.PriorityImageGen)
         {
             // 语音避让：AI 的 <speak> 通常排在 <generateimage> 之前，且 Speak 是并行内容函数，
@@ -2381,15 +2404,16 @@ public class ComfyuiService(
             return null;
 
         var styles = ParseStylePresets(cfg.StylePresets);
+        var wanted = StripOuterQuoteChars(styleName);
         var found = styles.FirstOrDefault(s =>
-            s.Name.Equals(styleName.Trim(), StringComparison.OrdinalIgnoreCase));
+            s.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase));
         if (found != null)
             return found;
 
         var available = string.Join("、", styles.Select(s => s.Name));
         throw new Exception(string.IsNullOrWhiteSpace(available)
-            ? $"未找到画风预设 \"{styleName}\"（当前未配置画风预设）"
-            : $"未找到画风预设 \"{styleName}\"；可用：{available}");
+            ? $"未找到画风预设 \"{wanted}\"（当前未配置画风预设）"
+            : $"未找到画风预设 \"{wanted}\"；可用：{available}");
     }
 
     /// <summary>把 JSON 对象字符串合并进目标对象（同名覆盖）。非法 JSON 直接抛错，避免静默出错图。</summary>
@@ -2832,8 +2856,8 @@ public class ComfyuiService(
         var cfg = Configuration ?? new ComfyuiConfig();
         var apiBase = ResolveAppMcpApiBase(cfg);
         var name = !string.IsNullOrWhiteSpace(templateName)
-            ? templateName!.Trim()
-            : (cfg.AppMcpTemplate ?? "").Trim();
+            ? StripOuterQuoteChars(templateName!)
+            : StripOuterQuoteChars(cfg.AppMcpTemplate ?? "");
         if (name.Length == 0)
         {
             var hint = _appMcpTemplates.Count > 0
@@ -2842,6 +2866,12 @@ public class ComfyuiService(
             interactor.Poke($"APP-MCP 模板模式：请指定模板（配置里的默认模板，或 generateimage 传 template=模板名）。当前可用：{hint}");
             return;
         }
+
+        // 已知模板名按忽略大小写对齐（避免大小写不同导致 404）
+        var knownTemplate = _appMcpTemplates.FirstOrDefault(t =>
+            t.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (knownTemplate != null)
+            name = knownTemplate.Name;
 
         var saveDir = ResolveSaveDir(cfg);
         Directory.CreateDirectory(saveDir);
@@ -2866,8 +2896,20 @@ public class ComfyuiService(
                 name = style!.Template.Trim();
 
             Log($"{(priorityMode ? "[优先] " : "")}[APP-MCP] 模板生图: template={name} api={apiBase}");
-            var tpl = await AppMcpClient.GetTemplateAsync(apiBase, name, cfg.ApiToken, ct)
-                      ?? throw new Exception($"APP-MCP 模板不存在或已禁用: {name}");
+            AppMcpClient.AppMcpTemplate? tpl;
+            try
+            {
+                tpl = await AppMcpClient.GetTemplateAsync(apiBase, name, cfg.ApiToken, ct);
+            }
+            catch (Exception ex) when (ex.Message.Contains("404", StringComparison.Ordinal))
+            {
+                var available = _appMcpTemplates.Count > 0
+                    ? string.Join("、", _appMcpTemplates.Select(t => t.Name))
+                    : "（未读取到模板列表）";
+                throw new Exception($"模板 \"{name}\" 不存在或已禁用（APP-MCP 返回 404）；当前可用模板：{available}");
+            }
+            if (tpl == null)
+                throw new Exception($"APP-MCP 模板不存在或已禁用: {name}");
 
             var parameters = BuildTemplateParams(cfg, tpl, prompt, style, templateParams);
             ApplyTemplateResolution(parameters, tpl, orientation, width, height, cfg);
@@ -2995,9 +3037,9 @@ public class ComfyuiService(
             return;
         }
 
-        var name = (template ?? "").Trim();
+        var name = StripOuterQuoteChars(template ?? "");
         if (name.Length == 0)
-            name = (cfg.AppMcpTemplate ?? "").Trim();
+            name = StripOuterQuoteChars(cfg.AppMcpTemplate ?? "");
 
         var knownTemplates = string.Join("、", _appMcpTemplates.Select(t => t.Name));
         if (name.Length == 0)
@@ -3101,11 +3143,12 @@ public class ComfyuiService(
 
         if (!string.IsNullOrWhiteSpace(name))
         {
+            var wanted = StripOuterQuoteChars(name);
             var style = styles.FirstOrDefault(s =>
-                s.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase));
+                s.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase));
             if (style == null)
             {
-                interactor.Poke($"status: not_found\nname: {name}\n" +
+                interactor.Poke($"status: not_found\nname: {wanted}\n" +
                     $"action: 画风预设不存在；可用: {string.Join("、", styles.Select(s => s.Name))}");
                 return;
             }
@@ -3676,13 +3719,303 @@ public class ComfyuiService(
         return (w, h);
     }
 
+    // ===================== 生成参数容错（中文引号 / 被吞并属性 / JSON） =====================
+
+    static readonly Regex SwallowedMarkerRegex = new(
+        @"(?i)(?<![A-Za-z0-9_])(style|templateparams|prompt|workflow)(?=\s*(?:[=:]|[""'{]))",
+        RegexOptions.Compiled);
+    static readonly Regex StyleInTailRegex = new(
+        @"(?i)(?<![A-Za-z0-9_])style\s*[=:]?\s*[""']?(?<v>[^""']*?)[""']?(?=\s*(?:templateparams|prompt|workflow)\b|\s*$)",
+        RegexOptions.Compiled);
+    static readonly Regex TemplateParamsMarkerRegex = new(
+        @"(?i)(?<![A-Za-z0-9_])templateparams\s*[=:]?\s*",
+        RegexOptions.Compiled);
+
+    static bool IsCurlyQuoteChar(char c)
+        => c is '“' or '”' or '＂' or '‘' or '’' or '「' or '」' or '『' or '』';
+
+    static string ReplaceCurlyQuotes(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        foreach (char c in s)
+        {
+            sb.Append(c switch
+            {
+                '“' or '”' or '＂' => '"',
+                '‘' or '’' => '\'',
+                _ => c
+            });
+        }
+        return sb.ToString();
+    }
+
+    static string StripOuterQuoteChars(string s)
+    {
+        s = s.Trim();
+        while (s.Length >= 2 && IsCurlyQuoteChar(s[0]) && IsCurlyQuoteChar(s[^1]))
+            s = s[1..^1].Trim();
+        // 仅当首尾是成对同类直引号时去掉（{"a":1} 这类 JSON 不会被误删）
+        if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
+            s = s[1..^1].Trim();
+        return s;
+    }
+
+    static string? CleanNameArg(string? raw)
+        => string.IsNullOrWhiteSpace(raw) ? raw : StripOuterQuoteChars(raw);
+
+    static bool IsValidJson(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s))
+            return false;
+        try
+        {
+            JsonNode.Parse(s);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static string RepairJsonPunctuation(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        foreach (char c in s)
+        {
+            sb.Append(c switch
+            {
+                '“' or '”' or '＂' => '"',
+                '‘' or '’' => '\'',
+                '：' => ':',
+                '，' => ',',
+                '｛' => '{',
+                '｝' => '}',
+                '［' => '[',
+                '］' => ']',
+                '　' => ' ',
+                _ => c
+            });
+        }
+        return sb.ToString();
+    }
+
+    static string? CleanJsonArg(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return raw;
+        var s = StripOuterQuoteChars(raw);
+        if (IsValidJson(s))
+            return s;
+        var repaired = RepairJsonPunctuation(s);
+        if (IsValidJson(repaired))
+        {
+            Log("检测到 JSON 参数里的弯引号/全角标点，已自动修正为标准 JSON");
+            return repaired;
+        }
+        return s;
+    }
+
+    static string NormalizeJsonPrompt(string prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt))
+            return prompt;
+        var trimmed = prompt.Trim();
+        bool looksJson = (trimmed.StartsWith("{", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal))
+                         || (trimmed.StartsWith("[", StringComparison.Ordinal) && trimmed.EndsWith("]", StringComparison.Ordinal));
+        if (!looksJson)
+            return prompt;
+        if (IsValidJson(trimmed))
+            return trimmed;
+        var repaired = RepairJsonPunctuation(trimmed);
+        if (IsValidJson(repaired))
+        {
+            Log("检测到 JSON 提示词里的弯引号/全角标点，已自动修正为标准 JSON");
+            return repaired;
+        }
+        return prompt;
+    }
+
+    static bool LooksLikeJsonPrompt(string? prompt)
+    {
+        var t = prompt?.Trim();
+        return !string.IsNullOrEmpty(t) && t.Length >= 2
+               && ((t[0] == '{' && t[^1] == '}') || (t[0] == '[' && t[^1] == ']'));
+    }
+
+    static bool NeedsSwallowedRepair(string raw)
+    {
+        foreach (char c in raw)
+        {
+            if (IsCurlyQuoteChar(c))
+                return true;
+        }
+        return SwallowedMarkerRegex.IsMatch(raw);
+    }
+
+    /// <summary>取开头的值（引号包裹的整段或遇到下一个属性名前的部分）与剩余属性串。</summary>
+    static (string Value, string Tail) SplitLeadingValueAndTail(string raw)
+    {
+        var s = ReplaceCurlyQuotes(raw).Trim();
+        if (s.Length == 0)
+            return ("", "");
+        if (s[0] == '"' || s[0] == '\'')
+        {
+            char q = s[0];
+            int end = s.IndexOf(q, 1);
+            if (end > 0)
+                return (s[1..end].Trim(), s[(end + 1)..].Trim());
+        }
+        var m = SwallowedMarkerRegex.Match(s);
+        if (m.Success && m.Index > 0)
+            return (s[..m.Index].Trim().Trim('"', '\''), s[m.Index..].Trim());
+        return (s.Trim(), "");
+    }
+
+    /// <summary>从被吞并的尾部串里按括号配对截出 JSON 对象/数组。</summary>
+    static string? ExtractJsonObjectOrArray(string s, int startIndex)
+    {
+        int start = -1;
+        for (int i = startIndex; i < s.Length; i++)
+        {
+            if (s[i] == '{' || s[i] == '[')
+            {
+                start = i;
+                break;
+            }
+        }
+        if (start < 0)
+            return null;
+
+        char open = s[start], close = open == '{' ? '}' : ']';
+        int depth = 0;
+        bool inStr = false, esc = false;
+        for (int i = start; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (inStr)
+            {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"')
+            {
+                inStr = true;
+                continue;
+            }
+            if (c == open) depth++;
+            else if (c == close)
+            {
+                depth--;
+                if (depth == 0)
+                    return s[start..(i + 1)];
+            }
+        }
+        return null;
+    }
+
+    static void ExtractSwallowedTail(string tail, ref string? style, ref string? templateParams)
+    {
+        if (string.IsNullOrWhiteSpace(tail))
+            return;
+        var t = ReplaceCurlyQuotes(tail).Trim();
+
+        // style 只在 templateparams 之前找，避免误匹配 JSON 里的 "style" 字段
+        int tpIdx = t.IndexOf("templateparams", StringComparison.OrdinalIgnoreCase);
+        var styleScope = tpIdx > 0 ? t[..tpIdx] : (tpIdx == 0 ? "" : t);
+        if (string.IsNullOrWhiteSpace(style) && styleScope.Length > 0)
+        {
+            var sm = StyleInTailRegex.Match(styleScope);
+            if (sm.Success)
+            {
+                var v = sm.Groups["v"].Value.Trim();
+                if (v.Length > 0)
+                    style = v;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(templateParams))
+        {
+            var tm = TemplateParamsMarkerRegex.Match(t);
+            if (tm.Success)
+            {
+                var json = ExtractJsonObjectOrArray(t, tm.Index + tm.Length);
+                if (json != null)
+                    templateParams = json;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 修复 AI 使用中文弯引号包裹属性值导致的「后续属性被吞进上一个属性值」。
+    /// 例如 template 收到 `“moss工作流”style“moss4插画”templateParams{...}` 时拆回三个参数。
+    /// </summary>
+    static void RepairSwallowedTemplateArgs(ref string? template, ref string? style, ref string? templateParams)
+    {
+        if (!string.IsNullOrWhiteSpace(template) && NeedsSwallowedRepair(template!))
+        {
+            var (value, tail) = SplitLeadingValueAndTail(template!);
+            if (value.Length > 0)
+                template = value;
+            if (tail.Length > 0)
+                ExtractSwallowedTail(tail, ref style, ref templateParams);
+        }
+
+        if (!string.IsNullOrWhiteSpace(style) && NeedsSwallowedRepair(style!))
+        {
+            var (value, tail) = SplitLeadingValueAndTail(style!);
+            if (value.Length > 0)
+                style = value;
+            if (tail.Length > 0)
+            {
+                string? unusedStyle = null;
+                ExtractSwallowedTail(tail, ref unusedStyle, ref templateParams);
+            }
+        }
+    }
+
+    static void NormalizeGenerateArguments(
+        ref string prompt, ref string? orientation, ref string? imagePath,
+        ref string? workflow, ref string? sampler, ref string? scheduler, ref string? model,
+        ref string? nodeOverrides, ref string? style, ref string? template, ref string? templateParams)
+    {
+        orientation = CleanNameArg(orientation);
+        imagePath = CleanNameArg(imagePath);
+        workflow = CleanNameArg(workflow);
+        sampler = CleanNameArg(sampler);
+        scheduler = CleanNameArg(scheduler);
+        model = CleanNameArg(model);
+        style = CleanNameArg(style);
+        template = CleanNameArg(template);
+        templateParams = CleanJsonArg(templateParams);
+        nodeOverrides = CleanJsonArg(nodeOverrides);
+
+        RepairSwallowedTemplateArgs(ref template, ref style, ref templateParams);
+
+        // 拆出来的字段可能仍带弯引号/全角标点，再清理一次
+        style = CleanNameArg(style);
+        template = CleanNameArg(template);
+        templateParams = CleanJsonArg(templateParams);
+        nodeOverrides = CleanJsonArg(nodeOverrides);
+        prompt = NormalizeJsonPrompt(prompt);
+    }
+
     /// <summary>
     /// 拼接固定正向提示词前缀与 AI 提示词，原样透传（不去重、不改写内容）。
     /// 只有前缀非空时才用 ", " 连接；两者皆空返回空串。
+    /// JSON 提示词（如 moss 布局提示词）不拼前缀，避免破坏 JSON 结构。
     /// </summary>
     static string BuildPositivePrompt(string prompt, string? prefix)
     {
         var body = prompt ?? "";
+        if (LooksLikeJsonPrompt(body))
+        {
+            if (!string.IsNullOrWhiteSpace(prefix))
+                Log("提示词是 JSON 格式，已跳过固定前缀拼接（避免破坏 JSON 结构）");
+            return body.Trim();
+        }
         if (string.IsNullOrWhiteSpace(prefix))
             return body;
 

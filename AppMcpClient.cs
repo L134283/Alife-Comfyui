@@ -86,7 +86,12 @@ internal static class AppMcpClient
         using var resp = await http.SendAsync(req, ct);
         var raw = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"APP-MCP HTTP {(int)resp.StatusCode}: {Short(raw)}");
+        {
+            var path = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsolutePath : url;
+            var detail = Short(raw);
+            throw new InvalidOperationException(
+                $"APP-MCP HTTP {(int)resp.StatusCode} ({method.Method} {path}): {(detail.Length > 0 ? detail : "无响应内容")}");
+        }
         if (string.IsNullOrWhiteSpace(raw)) return null;
         try
         {
